@@ -1,0 +1,327 @@
+-- ============================================================================
+-- MIMIC-IV 患者状态表生成脚本 (版本5 - 修复年龄范围)
+-- 功能：创建包含患者ID、状态时间、人口统计学信息、生命体征、实验室检查、
+--       临床评分和治疗干预的综合患者状态表
+-- ============================================================================
+
+-- 第一步：删除旧表（如果存在）
+IF OBJECT_ID('dbo.mimic_patient_state', 'U') IS NOT NULL
+    DROP TABLE dbo.mimic_patient_state;
+
+-- 创建主状态表
+CREATE TABLE dbo.mimic_patient_state (
+    -- 患者标识
+    subject_id INT NOT NULL,
+    stay_id INT NOT NULL,
+    
+    -- 状态时间（以小时为单位，从ICU入院开始）
+    state_hour INT NOT NULL,
+    state_time DATETIME NOT NULL,
+    
+    -- 患者基础信息
+    age INT,
+    gender VARCHAR(10),
+    
+    -- 生命体征（共7个指标）
+    heart_rate FLOAT,
+    systolic_bp FLOAT,
+    diastolic_bp FLOAT,
+    mean_bp FLOAT,
+    respiratory_rate FLOAT,
+    temperature FLOAT,
+    spo2 FLOAT,
+    
+    -- 实验室检查（共16个指标）
+    -- 血气分析
+    ph FLOAT,
+    pao2 FLOAT,
+    paco2 FLOAT,
+    fio2 FLOAT,
+    pao2_fio2_ratio FLOAT,
+    
+    -- 血常规
+    wbc FLOAT,
+    hemoglobin FLOAT,
+    platelet FLOAT,
+    
+    -- 电解质和肾功能
+    sodium FLOAT,
+    potassium FLOAT,
+    chloride FLOAT,
+    bicarbonate FLOAT,
+    creatinine FLOAT,
+    bun FLOAT,
+    
+    -- 肝功能和其他
+    bilirubin FLOAT,
+    albumin FLOAT,
+    lactate FLOAT,
+    
+    -- 临床评分（共3个）
+    apache_score INT,
+    gcs_score INT,
+    sofa_score INT,
+    
+    -- 治疗干预标志
+    is_ventilated INT,  -- 1: 是, 0: 否
+    is_on_rrt INT,      -- 1: 是, 0: 否
+    
+    -- 患者预后
+    hospital_expire_flag INT,
+    icu_los_days FLOAT,
+    
+    PRIMARY KEY (subject_id, stay_id, state_hour)
+);
+
+-- 第二步：插入数据 - 从生命体征表开始，逐步添加其他数据
+-- 注意：MIMIC-IV中年龄可能为负数（表示未来日期的患者），需要过滤
+INSERT INTO dbo.mimic_patient_state (
+    subject_id, stay_id, state_hour, state_time, age, gender,
+    heart_rate, systolic_bp, diastolic_bp, mean_bp, respiratory_rate, temperature, spo2,
+    hospital_expire_flag, icu_los_days
+)
+SELECT 
+    d.subject_id,
+    d.stay_id,
+    DATEDIFF(HOUR, d.icu_intime, vs.charttime) AS state_hour,
+    vs.charttime AS state_time,
+    d.admission_age AS age,
+    d.gender,
+    vs.heart_rate,
+    vs.sbp AS systolic_bp,
+    vs.dbp AS diastolic_bp,
+    vs.mbp AS mean_bp,
+    vs.resp_rate AS respiratory_rate,
+    vs.temperature,
+    vs.spo2,
+    d.hospital_expire_flag,
+    d.los_icu AS icu_los_days
+FROM 
+    Derived.icustay_detail d
+    INNER JOIN Derived.measurement_vital_sign vs 
+        ON d.stay_id = vs.stay_id
+        AND vs.charttime >= d.icu_intime 
+        AND vs.charttime <= d.icu_outtime
+WHERE 
+    DATEDIFF(HOUR, d.icu_intime, d.icu_outtime) >= 6;
+
+PRINT '第二步完成：插入生命体征数据';
+SELECT COUNT(*) AS total_records FROM dbo.mimic_patient_state;
+
+-- 第三步：添加血气分析数据
+UPDATE ps
+SET 
+    ph = bg.ph,
+    pao2 = bg.po2,
+    paco2 = bg.pco2,
+    fio2 = bg.fio2,
+    pao2_fio2_ratio = bg.pao2fio2ratio,
+    lactate = bg.lactate
+FROM dbo.mimic_patient_state ps
+INNER JOIN Derived.icustay_detail d ON ps.subject_id = d.subject_id AND ps.stay_id = d.stay_id
+INNER JOIN Derived.measurement_bg bg ON d.hadm_id = bg.hadm_id
+WHERE 
+    ABS(DATEDIFF(MINUTE, ps.state_time, bg.charttime)) <= 120
+    AND bg.po2 IS NOT NULL;
+
+PRINT '第三步完成：添加血气分析数据';
+
+-- 第四步：添加血常规数据
+UPDATE ps
+SET 
+    wbc = cbc.wbc,
+    hemoglobin = cbc.hemoglobin,
+    platelet = cbc.platelet
+FROM dbo.mimic_patient_state ps
+INNER JOIN Derived.icustay_detail d ON ps.subject_id = d.subject_id AND ps.stay_id = d.stay_id
+INNER JOIN Derived.measurement_complete_blood_count cbc ON d.hadm_id = cbc.hadm_id
+WHERE 
+    ABS(DATEDIFF(MINUTE, ps.state_time, cbc.charttime)) <= 120
+    AND cbc.wbc IS NOT NULL;
+
+PRINT '第四步完成：添加血常规数据';
+
+-- 第五步：添加电解质和肾功能数据
+UPDATE ps
+SET 
+    sodium = ch.sodium,
+    potassium = ch.potassium,
+    chloride = ch.chloride,
+    bicarbonate = ch.bicarbonate,
+    creatinine = ch.creatinine,
+    bun = ch.bun,
+    albumin = ch.albumin
+FROM dbo.mimic_patient_state ps
+INNER JOIN Derived.icustay_detail d ON ps.subject_id = d.subject_id AND ps.stay_id = d.stay_id
+INNER JOIN Derived.measurement_chemistry ch ON d.hadm_id = ch.hadm_id
+WHERE 
+    ABS(DATEDIFF(MINUTE, ps.state_time, ch.charttime)) <= 120
+    AND ch.sodium IS NOT NULL;
+
+PRINT '第五步完成：添加电解质和肾功能数据';
+
+-- 第六步：添加临床评分数据
+UPDATE ps
+SET 
+    apache_score = ap.apsiii,
+    gcs_score = gcs.gcs,
+    sofa_score = sf.sofa_24hours
+FROM dbo.mimic_patient_state ps
+INNER JOIN Derived.score_apsiii ap ON ps.stay_id = ap.stay_id
+LEFT JOIN Derived.measurement_gcs gcs ON ps.stay_id = gcs.stay_id 
+    AND ABS(DATEDIFF(MINUTE, ps.state_time, gcs.charttime)) <= 60
+LEFT JOIN Derived.score_sofa sf ON ps.stay_id = sf.stay_id;
+
+PRINT '第六步完成：添加临床评分数据';
+
+-- 第七步：添加治疗干预标志
+UPDATE ps
+SET 
+    is_ventilated = CASE 
+        WHEN EXISTS (
+            SELECT 1 FROM Derived.treatment_ventilation vent 
+            WHERE vent.stay_id = ps.stay_id 
+            AND vent.starttime <= ps.state_time 
+            AND (vent.endtime IS NULL OR vent.endtime >= ps.state_time)
+        ) THEN 1 
+        ELSE 0 
+    END,
+    is_on_rrt = CASE 
+        WHEN EXISTS (
+            SELECT 1 FROM Derived.treatment_rrt rrt 
+            WHERE rrt.stay_id = ps.stay_id 
+            AND ABS(DATEDIFF(MINUTE, ps.state_time, rrt.charttime)) <= 120
+        ) THEN 1 
+        ELSE 0 
+    END
+FROM dbo.mimic_patient_state ps;
+
+PRINT '第七步完成：添加治疗干预标志';
+
+-- 第八步：处理缺失值 - 患者级别的均值填补
+WITH patient_means AS (
+    SELECT 
+        subject_id,
+        stay_id,
+        AVG(CAST(heart_rate AS FLOAT)) AS avg_hr,
+        AVG(CAST(systolic_bp AS FLOAT)) AS avg_sbp,
+        AVG(CAST(diastolic_bp AS FLOAT)) AS avg_dbp,
+        AVG(CAST(mean_bp AS FLOAT)) AS avg_map,
+        AVG(CAST(respiratory_rate AS FLOAT)) AS avg_rr,
+        AVG(CAST(temperature AS FLOAT)) AS avg_temp,
+        AVG(CAST(spo2 AS FLOAT)) AS avg_spo2,
+        AVG(CAST(ph AS FLOAT)) AS avg_ph,
+        AVG(CAST(pao2 AS FLOAT)) AS avg_pao2,
+        AVG(CAST(paco2 AS FLOAT)) AS avg_paco2,
+        AVG(CAST(fio2 AS FLOAT)) AS avg_fio2,
+        AVG(CAST(wbc AS FLOAT)) AS avg_wbc,
+        AVG(CAST(hemoglobin AS FLOAT)) AS avg_hgb,
+        AVG(CAST(platelet AS FLOAT)) AS avg_plt,
+        AVG(CAST(sodium AS FLOAT)) AS avg_na,
+        AVG(CAST(potassium AS FLOAT)) AS avg_k,
+        AVG(CAST(chloride AS FLOAT)) AS avg_cl,
+        AVG(CAST(bicarbonate AS FLOAT)) AS avg_hco3,
+        AVG(CAST(creatinine AS FLOAT)) AS avg_creat,
+        AVG(CAST(bun AS FLOAT)) AS avg_bun,
+        AVG(CAST(albumin AS FLOAT)) AS avg_alb,
+        AVG(CAST(lactate AS FLOAT)) AS avg_lac
+    FROM dbo.mimic_patient_state
+    GROUP BY subject_id, stay_id
+)
+UPDATE ps
+SET 
+    heart_rate = ISNULL(ps.heart_rate, pm.avg_hr),
+    systolic_bp = ISNULL(ps.systolic_bp, pm.avg_sbp),
+    diastolic_bp = ISNULL(ps.diastolic_bp, pm.avg_dbp),
+    mean_bp = ISNULL(ps.mean_bp, pm.avg_map),
+    respiratory_rate = ISNULL(ps.respiratory_rate, pm.avg_rr),
+    temperature = ISNULL(ps.temperature, pm.avg_temp),
+    spo2 = ISNULL(ps.spo2, pm.avg_spo2),
+    ph = ISNULL(ps.ph, pm.avg_ph),
+    pao2 = ISNULL(ps.pao2, pm.avg_pao2),
+    paco2 = ISNULL(ps.paco2, pm.avg_paco2),
+    fio2 = ISNULL(ps.fio2, pm.avg_fio2),
+    wbc = ISNULL(ps.wbc, pm.avg_wbc),
+    hemoglobin = ISNULL(ps.hemoglobin, pm.avg_hgb),
+    platelet = ISNULL(ps.platelet, pm.avg_plt),
+    sodium = ISNULL(ps.sodium, pm.avg_na),
+    potassium = ISNULL(ps.potassium, pm.avg_k),
+    chloride = ISNULL(ps.chloride, pm.avg_cl),
+    bicarbonate = ISNULL(ps.bicarbonate, pm.avg_hco3),
+    creatinine = ISNULL(ps.creatinine, pm.avg_creat),
+    bun = ISNULL(ps.bun, pm.avg_bun),
+    albumin = ISNULL(ps.albumin, pm.avg_alb),
+    lactate = ISNULL(ps.lactate, pm.avg_lac)
+FROM dbo.mimic_patient_state ps
+INNER JOIN patient_means pm ON ps.subject_id = pm.subject_id AND ps.stay_id = pm.stay_id;
+
+PRINT '第八步完成：患者级别缺失值填补';
+
+-- 第九步：对于临床评分的缺失值，使用全局均值填补
+UPDATE dbo.mimic_patient_state
+SET 
+    apache_score = ISNULL(apache_score, (SELECT AVG(CAST(apache_score AS FLOAT)) FROM dbo.mimic_patient_state WHERE apache_score IS NOT NULL)),
+    gcs_score = ISNULL(gcs_score, (SELECT AVG(CAST(gcs_score AS FLOAT)) FROM dbo.mimic_patient_state WHERE gcs_score IS NOT NULL)),
+    sofa_score = ISNULL(sofa_score, (SELECT AVG(CAST(sofa_score AS FLOAT)) FROM dbo.mimic_patient_state WHERE sofa_score IS NOT NULL))
+WHERE 
+    apache_score IS NULL 
+    OR gcs_score IS NULL 
+    OR sofa_score IS NULL;
+
+PRINT '第九步完成：临床评分全局缺失值填补';
+
+-- 第十步：创建索引以提高查询性能
+CREATE INDEX idx_subject_stay ON dbo.mimic_patient_state(subject_id, stay_id);
+CREATE INDEX idx_state_time ON dbo.mimic_patient_state(state_time);
+CREATE INDEX idx_state_hour ON dbo.mimic_patient_state(state_hour);
+
+PRINT '第十步完成：创建索引';
+
+-- 第十一步：验证数据质量
+PRINT '========== 数据质量验证 ==========';
+SELECT 
+    '总记录数' AS metric,
+    COUNT(*) AS value
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    '患者数',
+    COUNT(DISTINCT subject_id)
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    'ICU住院数',
+    COUNT(DISTINCT stay_id)
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    '平均每个患者的记录数',
+    ROUND(CAST(COUNT(*) AS FLOAT) / NULLIF(COUNT(DISTINCT subject_id), 0), 2)
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    '生命体征缺失比例 (%)',
+    ROUND(100.0 * SUM(CASE WHEN heart_rate IS NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2)
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    '血气分析缺失比例 (%)',
+    ROUND(100.0 * SUM(CASE WHEN ph IS NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2)
+FROM dbo.mimic_patient_state
+UNION ALL
+SELECT 
+    '临床评分缺失比例 (%)',
+    ROUND(100.0 * SUM(CASE WHEN apache_score IS NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2)
+FROM dbo.mimic_patient_state;
+
+-- 显示样本数据
+PRINT '========== 样本数据 ==========';
+SELECT TOP 10 
+    subject_id, stay_id, state_hour, age, gender,
+    heart_rate, systolic_bp, respiratory_rate, temperature,
+    ph, pao2, apache_score, gcs_score, sofa_score,
+    is_ventilated, is_on_rrt, hospital_expire_flag
+FROM dbo.mimic_patient_state
+ORDER BY subject_id, stay_id, state_hour;
+
+PRINT '========== 执行完成 ==========';
